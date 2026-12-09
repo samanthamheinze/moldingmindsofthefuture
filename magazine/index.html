@@ -510,6 +510,9 @@ svg.bc-full{margin-bottom:6px!important}
 .ctrl button:disabled{opacity:.3;cursor:default}
 .ctrl button:focus-visible{outline:3px solid var(--green);outline-offset:2px}
 #where{font-size:14px;min-width:110px;text-align:center}
+/* one soft shadow: only the pages you can see cast a shadow (stacked page shadows were piling up into a gray blur) */
+.leaf .pg{box-shadow:0 10px 26px rgba(38,48,44,.12)}
+.leaf:not(.flipped) ~ .leaf:not(.flipped) .pg,.leaf.flipped:has(+ .leaf.flipped) .pg{box-shadow:none}
 </style>
 </head>
 <body>
