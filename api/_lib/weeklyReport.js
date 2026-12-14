@@ -1,8 +1,10 @@
 // Builds the Monday "weekly growth report" email from the Neon data the site
 // already collects: signups (leads), where they came from (source + UTM),
 // unsubscribes, TPT click-throughs (clicks) and newsletter sends (campaigns).
-// Website traffic (GA4) and TPT sales are not in this database, so they are
-// not in the report.
+// Website traffic comes from GA4 (./ga4.js) when GA4_* env vars are set; if
+// that fails the report still sends without the website section. TPT sales
+// are not available.
+import { fetchGa4Weekly } from './ga4.js';
 
 const TZ = 'Asia/Kolkata';
 const DAY = 24 * 60 * 60 * 1000;
@@ -140,7 +142,16 @@ export async function buildWeeklyReport(sql, now = new Date()) {
     trend.push({ weekStart: new Date(end.getTime() - (i + 1) * 7 * DAY), n: row ? row.n : 0 });
   }
 
-  const data = { start, end, totals, newLeads, channels, forms, clickTotals, clickSources, campaigns, dueDrafts, lastCampaign, trend };
+  let ga = null;
+  let gaError = null;
+  try {
+    ga = await fetchGa4Weekly();
+  } catch (err) {
+    console.error('weeklyReport: GA4 fetch failed', err);
+    gaError = true;
+  }
+
+  const data = { ga, gaError, start, end, totals, newLeads, channels, forms, clickTotals, clickSources, campaigns, dueDrafts, lastCampaign, trend };
   return { subject: subjectFor(data), html: renderHtml(data), data };
 }
 
@@ -192,7 +203,14 @@ function trendChart(trend) {
 
 function takeaways(d) {
   const out = [];
-  const { totals, channels, clickTotals, lastCampaign, end, dueDrafts } = d;
+  const { totals, channels, clickTotals, lastCampaign, end, dueDrafts, ga } = d;
+  if (ga) {
+    const v = ga.totals.week.visitors;
+    out.push(`${v} visitor${v === 1 ? '' : 's'} on your website this week (${ga.totals.prev.visitors} the week before).`);
+    const topCh = ga.channels.find((c) => c.week > 0);
+    if (topCh) out.push(`Most visits came from ${topCh.channel.toLowerCase()} (${topCh.week} of ${ga.totals.week.sessions}).`);
+    if (v > 0) out.push(`${Math.round((totals.new_week / v) * 1000) / 10}% of visitors signed up for your emails.`);
+  }
   if (totals.new_week === 0) out.push('No new sign-ups this week. A Pinterest pin or Instagram post pointing to the Free Resources page is the quickest way to restart the flow.');
   else if (totals.new_week > totals.new_prev) out.push(`Sign-ups grew this week (${totals.new_week} vs ${totals.new_prev}).`);
   else if (totals.new_week < totals.new_prev) out.push(`Sign-ups slowed this week (${totals.new_week} vs ${totals.new_prev}).`);
@@ -206,6 +224,37 @@ function takeaways(d) {
   if (dueDrafts.length) out.push(`${dueDrafts.length} newsletter draft${dueDrafts.length === 1 ? ' is' : 's are'} scheduled for this coming week.`);
   if (totals.welcome_errors > 0) out.push(`${totals.welcome_errors} welcome email${totals.welcome_errors === 1 ? '' : 's'} failed to send this week. Ask Claude to check.`);
   return out;
+}
+
+const CHANNEL_NOTES = {
+  'Organic Search': 'Google and other search engines',
+  'Direct': 'typed your address or used a bookmark',
+  'Organic Social': 'Pinterest, Instagram, Facebook',
+  'Referral': 'links on other websites',
+  'Email': 'your emails',
+  'Unassigned': "Google couldn't tell",
+};
+
+function websiteSection(d) {
+  const { ga, totals } = d;
+  if (!ga) return '';
+  const w = ga.totals.week;
+  const p = ga.totals.prev;
+  const rate = w.visitors > 0 ? `${Math.round((totals.new_week / w.visitors) * 1000) / 10}%` : '0%';
+  const stats = `<table width="100%" cellpadding="0" cellspacing="0" style="margin:0 -6px"><tr>
+      ${stat(w.visitors, 'Visitors', change(w.visitors, p.visitors))}
+      ${stat(w.pageViews, 'Page views', change(w.pageViews, p.pageViews))}
+      ${stat(rate, 'Visitors who subscribed', { text: `${w.newVisitors} first-time visitors`, color: C.muted })}
+    </tr></table>`;
+  const channels = table(['How people found you', 'This week', 'Last week'],
+    ga.channels.map((c) => [CHANNEL_NOTES[c.channel] ? `${c.channel} (${CHANNEL_NOTES[c.channel]})` : c.channel, c.week, c.prev]),
+    'No visits recorded.');
+  const sources = table(['Top sites sending visitors', 'Visits'],
+    ga.sources.map((s) => [s.source === '(direct)' ? 'Direct' : s.source, s.sessions]), 'No visits recorded.');
+  const pages = table(['Most viewed pages', 'Views'],
+    ga.pages.map((x) => [x.page === '/' ? 'Home (/)' : x.page, x.views]), 'No page views recorded.');
+  return section('Website visitors', stats + '<div style="height:12px"></div>' + channels +
+    '<div style="height:12px"></div>' + sources + '<div style="height:12px"></div>' + pages);
 }
 
 function renderHtml(d) {
@@ -231,6 +280,7 @@ function renderHtml(d) {
       ${stat(totals.educator, 'Educators', null)}
       ${stat(totals.both, 'Both lists', null)}
     </tr></table></td></tr>`,
+    websiteSection(d),
     section('What stands out', `<ul style="margin:0;padding-left:20px;font-size:14px;color:${C.ink};line-height:1.5">${tips}</ul>`),
     section('Sign-up trend', trendChart(trend)),
     section('Channels: where subscribers came from',
@@ -252,7 +302,7 @@ function renderHtml(d) {
       (dueDrafts.length ? `<p style="margin:10px 0 0;font-size:14px;color:${C.ink}">Coming up: ${dueDrafts.map((x) => `${esc(x.subject)} (${esc(String(x.scheduled_for).slice(0, 10))})`).join('; ')}</p>` : '')),
     section('Unsubscribes', `<p style="margin:0;font-size:14px;color:${C.ink}">${totals.unsub_week} this week (${totals.unsub_prev} the week before).</p>`),
     `<tr><td style="padding:22px 24px 26px;font-size:12px;color:${C.muted};line-height:1.5">
-      Not included yet: website visitors (Google Analytics), TPT sales, and Pinterest or Instagram reach.<br>
+      Website numbers come from Google Analytics and cover the 7 days up to yesterday.${d.ga ? '' : ' (Google Analytics data was unavailable this week.)'} Not included: TPT sales and Pinterest or Instagram reach.<br>
       Full subscriber list: <a href="${esc(site)}/admin/" style="color:${C.accent}">${esc(site.replace(/^https?:\/\//, ''))}/admin</a>
     </td></tr>`,
   ];
